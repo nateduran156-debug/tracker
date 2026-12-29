@@ -8,10 +8,12 @@ const db=new pg.Pool({connectionString:DATABASE_URL});
 await db.query(`CREATE TABLE IF NOT EXISTS users (id text PRIMARY KEY, roblox text, username text, pending text, alerts boolean DEFAULT false, last_session text, started timestamptz, updated timestamptz);
 CREATE TABLE IF NOT EXISTS sessions (id bigserial PRIMARY KEY, user_id text, place text, job text, game text, started timestamptz DEFAULT now(), ended timestamptz);
 `);
+await db.query(`CREATE TABLE IF NOT EXISTS watches (owner_id text NOT NULL, target_id text NOT NULL, username text NOT NULL, last_session text, PRIMARY KEY(owner_id,target_id));`);
 const client=new Client({intents:[GatewayIntentBits.Guilds,GatewayIntentBits.DirectMessages]});
-const names=['track','status','profile','game','history','watchlist','alerts','leaderboard','stats','playtime','sessions','compare','export','help','link','unlink'];
+const names=['track','untrack','status','profile','game','history','watchlist','alerts','leaderboard','stats','playtime','sessions','compare','export','help','link','unlink'];
 const commands=names.map(n=>{
- let b=new SlashCommandBuilder().setName(n).setDescription(({track:'Show your shared session card',status:'Show your presence',profile:'Show your linked profile',game:'Show your current game',history:'Show your session history',watchlist:'Show your linked account',alerts:'Toggle your session alerts',leaderboard:'Show your own session totals',stats:'Show your session statistics',playtime:'Show recorded playtime',sessions:'List recorded sessions',compare:'Compare your recent sessions',export:'Export your session records',help:'List commands',link:'Link your Roblox account',unlink:'Remove your account and records'})[n]);
+ let b=new SlashCommandBuilder().setName(n).setDescription(({track:'Track an opted-in Roblox player',untrack:'Stop tracking a player',status:'Show your presence',profile:'Show your linked profile',game:'Show your current game',history:'Show your session history',watchlist:'Show your linked account',alerts:'Toggle your session alerts',leaderboard:'Show your own session totals',stats:'Show your session statistics',playtime:'Show recorded playtime',sessions:'List recorded sessions',compare:'Compare your recent sessions',export:'Export your session records',help:'List commands',link:'Link your Roblox account',unlink:'Remove your account and records'})[n]);
+ if(n==='track'||n==='untrack') b.addStringOption(o=>o.setName('username').setDescription('Roblox username').setRequired(true));
  if(n==='link') b.addStringOption(o=>o.setName('username').setDescription('Your Roblox username').setRequired(true));
  if(n==='alerts') b.addBooleanOption(o=>o.setName('enabled').setDescription('Enable DM alerts').setRequired(true));
  return {...b.toJSON(),integration_types:[1],contexts:[1,2]};
@@ -69,13 +71,30 @@ async function handle(i){
   await db.query('INSERT INTO users(id,roblox,username,pending) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO UPDATE SET roblox=EXCLUDED.roblox,username=EXCLUDED.username,pending=EXCLUDED.pending',[id,String(a.id),a.name,code]);
   return reply('To verify ownership, put this code in your Roblox profile description: `'+code+'`. Then run /link again with the same username to verify.');
  }
+ if(n==='track'||n==='untrack'){
+ const name=i.options.getString('username',true);
+ const r=await post('https://users.roblox.com/v1/usernames/users',{usernames:[name],excludeBannedUsers:true});
+ const a=r.data?.[0];if(!a)return reply('Roblox user not found.');
+ const target=String(a.id);
+ if(n==='untrack'){await db.query('DELETE FROM watches WHERE owner_id=$1 AND target_id=$2',[id,target]);return reply('Stopped tracking '+a.name+'.');}
+ const shared=(await db.query('SELECT * FROM users WHERE roblox=$1 AND pending IS NULL LIMIT 1',[target])).rows[0];
+ if(!shared)return reply('This player must verify their own account with /link before they can be tracked.');
+ if(shared.id===id)return reply('Choose another player.');
+ const p=await presence(target);const key=p.userPresenceType===2&&p.gameId?String(p.placeId||'')+':'+p.gameId:'';
+ await db.query('INSERT INTO watches(owner_id,target_id,username,last_session) VALUES($1,$2,$3,$4) ON CONFLICT(owner_id,target_id) DO NOTHING',[id,target,a.name,key]);
+ return reply('Tracking '+a.name+'. Session changes will be sent to your DMs when available.');
+ }
+ if(n==='watchlist'){
+ const rows=(await db.query('SELECT username FROM watches WHERE owner_id=$1 ORDER BY username',[id])).rows;
+ return reply(rows.length?rows.map(x=>x.username).join('\\n'):'No players tracked. Use /track.');
+ }
  if(!u?.roblox)return reply('Link your own Roblox account with /link first.');
  if(u.pending){
   if(n!=='link')return reply('Finish verification by running /link with the same username.');
   const a=await profile(u.roblox);if(!a.description?.includes(u.pending))return reply('Verification code not found in your profile description. Add it and retry /link.');
   await db.query('UPDATE users SET pending=NULL WHERE id=$1',[id]);return reply('Account verified. You can remove the code from your profile.');
  }
- if(n==='unlink'){await db.query('DELETE FROM sessions WHERE user_id=$1',[id]);await db.query('DELETE FROM users WHERE id=$1',[id]);return reply('Account and session records removed.')}
+ if(n==='unlink'){await db.query('DELETE FROM watches WHERE target_id=$1 OR owner_id=$2',[u.roblox,id]);await db.query('DELETE FROM sessions WHERE user_id=$1',[id]);await db.query('DELETE FROM users WHERE id=$1',[id]);return reply('Account and session records removed.')}
  if(n==='alerts'){await db.query('UPDATE users SET alerts=$2 WHERE id=$1',[id,i.options.getBoolean('enabled',true)]);return reply('DM alerts updated. Make sure your Discord DMs are open.')}
  if(n==='watchlist')return reply('Linked account: '+u.username+' (only your verified account is tracked).');
  if(['history','sessions','export','stats','playtime','leaderboard','compare'].includes(n)){
@@ -89,10 +108,20 @@ async function handle(i){
  return reply({files:[await card(u,p,g,n==='refresh'?'track':n)],components:[buttons()]});
 }
 client.on('interactionCreate',async i=>{if(!i.isChatInputCommand()&&!i.isButton())return;try{await handle(i)}catch(e){console.error(e.message);try{if(i.deferred||i.replied)await i.editReply({content:'Could not complete the request. Try again later.'});else await i.reply({content:'Could not complete the request.',flags:MessageFlags.Ephemeral})}catch{}}});
+async function pollWatches(){
+ const rows=(await db.query('SELECT w.* FROM watches w JOIN users u ON u.roblox=w.target_id AND u.pending IS NULL')).rows;
+ for(const w of rows){try{
+ const p=await presence(w.target_id);const key=p.userPresenceType===2&&p.gameId?String(p.placeId||'')+':'+p.gameId:'';
+ if(key!== (w.last_session||'')){
+ await db.query('UPDATE watches SET last_session=$3 WHERE owner_id=$1 AND target_id=$2',[w.owner_id,w.target_id,key]);
+ if(key){const dest=await client.users.fetch(w.owner_id);await dest.send({content:w.username+' joined or switched games.',files:[await card({username:w.username,roblox:w.target_id},p,await game(p))]});}
+ }
+ }catch(e){console.error('Watch:',e.message)}}
+}
 let polling=false;
 client.once('ready',async()=>{
  console.log('Tracker ready');
  await new REST({version:'10'}).setToken(DISCORD_TOKEN).put(Routes.applicationCommands(DISCORD_CLIENT_ID),{body:commands});
- setInterval(async()=>{if(polling)return;polling=true;try{const rows=(await db.query('SELECT * FROM users WHERE pending IS NULL AND alerts=true')).rows;for(const u of rows){try{await sync(u,true)}catch(e){console.error(e.message)}await new Promise(r=>setTimeout(r,1200))}}finally{polling=false}},60000);
+ setInterval(async()=>{if(polling)return;polling=true;try{await pollWatches();const rows=(await db.query('SELECT * FROM users WHERE pending IS NULL AND alerts=true')).rows;for(const u of rows){try{await sync(u,true)}catch(e){console.error(e.message)}await new Promise(r=>setTimeout(r,1200))}}finally{polling=false}},60000);
 });
 await client.login(DISCORD_TOKEN);
