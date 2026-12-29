@@ -54,6 +54,13 @@ async function handle(i){
  const reply=x=>i.editReply(typeof x==='string'?{content:x}:x);
  let u=await user(id);
  if(n==='help')return reply('Commands: '+names.map(x=>'/'+x).join(', ')+'\nLink your own Roblox account with /link first. Alerts are sent to your DMs.');
+ if(n==='link' && u?.pending){
+  const name=i.options.getString('username',true);
+  const a=await profile(u.roblox);
+  if(a.name.toLowerCase()!==name.toLowerCase())return reply('Use the same username to verify.');
+  if(!a.description?.includes(u.pending))return reply('Verification code not found in your profile description. Add it and retry /link.');
+  await db.query('UPDATE users SET pending=NULL WHERE id=$1',[id]);return reply('Account verified. You can remove the code from your profile.');
+ }
  if(n==='link'){
   const name=i.options.getString('username',true);
   const r=await post('https://users.roblox.com/v1/usernames/users',{usernames:[name],excludeBannedUsers:true});const a=r.data?.[0];if(!a)return reply('Roblox user not found.');
